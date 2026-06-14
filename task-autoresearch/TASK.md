@@ -30,7 +30,13 @@ task-autoresearch/
 
 ## Hardware
 
-2× NVIDIA H100 (80 GB) recommended — GPU agents run sequentially per device, pinned to `CUDA_VISIBLE_DEVICES=0` and `=1`.
+Hardware-adaptive — `launch.py` auto-detects the local GPUs and sizes the agent pool to match (`HARDWARE.json` in the run dir). At most one nanoGPT training runs per physical GPU at a time.
+
+- **Reference rig:** 2× NVIDIA H100 (80 GB) — two agents train concurrently on `CUDA_VISIBLE_DEVICES=0` and `=1`.
+- **Single consumer GPU** (e.g. RTX 2060 Super, 8 GB): one training at a time on device 0. Because VRAM is small (`low_vram: true`), agents must keep configs small — reduced `batch_size`/sequence length, **gradient accumulation** to preserve the effective token budget, bf16/fp16 autocast, fewer/narrower layers — and fall back to CPU if a config still OOMs. Expect cycles to take noticeably longer than on an H100; that is fine.
+- **CPU-only** (no GPU, or `AUTOSCI_FORCE_CPU=1`): everything runs on CPU+RAM with small configs. Slow but functional.
+
+Override detection with `AUTOSCI_NUM_GPUS`, `AUTOSCI_GPU_VRAM_MB`, `AUTOSCI_GPU_AGENTS`, or `AUTOSCI_FORCE_CPU` (see `system/reference/HARDWARE.md`).
 
 ## Metric
 

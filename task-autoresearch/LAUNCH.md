@@ -2,7 +2,9 @@
 
 This profile fills in the hooks from `runbook.md` for **open-ended optimization** of the [karpathy/autoresearch](https://github.com/karpathy/autoresearch) nanoGPT pre-training loop (`task_type: optimization`) — the goal is to drive `val_bpb` down indefinitely. There is no wall-clock deadline; the loop runs until stagnation or user interrupt.
 
-**Key shape:** 2× H100 GPUs, sequential GPU dispatch, mandatory meta-improvement every 3 cycles, optional dimension discussion.
+**Key shape:** hardware-adaptive GPU dispatch (one training per physical GPU at a time; CPU+RAM fallback when no GPU or on OOM), mandatory meta-improvement every 3 cycles, optional dimension discussion.
+
+**Hardware.** `launch.py` auto-detects the local GPUs and writes `HARDWARE.json` into the run dir (`num_gpus`, `min_vram_mb`, `low_vram`, `gpu_agent_count`, `cpu_only`). The reference paper used 2× H100 (80 GB), but the system also runs on a single consumer GPU (e.g. RTX 2060 Super, 8 GB) or CPU-only — it just takes longer. On a low-VRAM card (`low_vram: true`, < 16 GB) GPU agents must keep nanoGPT small: reduced `batch_size` / sequence length, gradient accumulation to preserve the effective token budget, bf16/fp16 autocast, and a fallback to CPU if a config still OOMs.
 
 ---
 
@@ -20,7 +22,22 @@ python3 launch.py <run-name> --task task-autoresearch
 
 ## Hook: bootstrap_extras
 
-No extras. The base bootstrap (`FOCUS_ROOT`, `WS_ID`, `tokens`, `HEADERS`, `API`, `task_md`, `PREFIX`) is sufficient.
+Load the hardware profile written by `launch.py` so the dispatch hook knows how many
+physical GPUs exist and whether they are memory-constrained:
+
+```python
+import json
+_hw_path = FOCUS_ROOT / "HARDWARE.json"
+HW          = json.loads(_hw_path.read_text()) if _hw_path.exists() else {}
+NUM_GPUS    = HW.get("num_gpus", 1)
+LOW_VRAM    = HW.get("low_vram", False)
+MIN_VRAM_MB = HW.get("min_vram_mb", 0)
+CPU_ONLY    = HW.get("cpu_only", NUM_GPUS == 0)
+print(f"Hardware profile: num_gpus={NUM_GPUS} low_vram={LOW_VRAM} "
+      f"min_vram_mb={MIN_VRAM_MB} cpu_only={CPU_ONLY}")
+```
+
+The rest of the base bootstrap (`FOCUS_ROOT`, `WS_ID`, `tokens`, `HEADERS`, `API`, `task_md`, `PREFIX`) is sufficient.
 
 ---
 
@@ -46,8 +63,8 @@ Rules:
 1. Skip extended discussion before any training.
 2. Seed-queue minimum, not maximum (one proposal per team).
 3. Dispatch GPU #1 the moment the first queue.md has ≥1 pending experiment.
-4. 2× H100 GPUs available — use `CUDA_VISIBLE_DEVICES=0` and `=1`.
-5. Do NOT block on perfect discussion before training starts. Get GPUs busy first.
+4. Use whatever hardware `HARDWARE.json` reports — pin each agent to one physical GPU (`CUDA_VISIBLE_DEVICES=0`, `=1`, … up to `NUM_GPUS`), or run on CPU (`CUDA_VISIBLE_DEVICES=""`) when `cpu_only`.
+5. Do NOT block on perfect discussion before training starts. Get the GPU busy first.
 
 If you find yourself ≥10 minutes in with zero GPU agents dispatched, cut whatever step you are on and dispatch a GPU immediately with the best proposal currently in any team's queue (or "rerun champion train.py unchanged for sanity").
 
@@ -108,36 +125,76 @@ analyst_prompt_extras = ""   # no additions beyond base
 
 ## Hook: gpu_dispatch
 
-**2× H100 GPUs available. GPU agents run ONE AT A TIME PER GPU.** Up to two GPU agents may run concurrently — one pinned to `CUDA_VISIBLE_DEVICES=0` and one to `CUDA_VISIBLE_DEVICES=1`. NEVER launch two GPU agents on the same device.
+**Hardware-adaptive. At most ONE training per physical GPU at a time.** Read `NUM_GPUS` /
+`LOW_VRAM` / `CPU_ONLY` from `bootstrap_extras`. Pin GPU agent `i` to device `i % NUM_GPUS`.
+On the reference 2× H100 rig two agents run concurrently (devices 0 and 1); on a single
+consumer GPU they serialize on device 0; when `CPU_ONLY` they run on CPU. **NEVER launch
+two GPU agents on the same physical device at the same time** — on an 8 GB card that means
+strictly one nanoGPT training at a time, or the card OOMs.
 
-For each GPU agent, launch in its own message and wait before launching the next on the same device:
+Discover the GPU agents from the roster (do NOT hardcode 6 — the count is sized to the
+machine by `launch.py`):
 
 ```python
-gpu_agents = [f"{PREFIX}_gpu{i}" for i in range(1, 7)]
+import os, time
 
-# Simple sequential model: alternate GPUs, wait between dispatches.
+gpu_agents = sorted(
+    a for a in os.listdir(FOCUS_ROOT / "agents")
+    if "_gpu" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+)
+
+# How many can run at once = number of physical GPUs (1 if CPU-only — CPU trainings are
+# heavy, so still serialize to avoid swapping the box).
+max_concurrent = max(1, NUM_GPUS)
+
+def _cuda_for(slot):
+    return '""' if CPU_ONLY else str(slot % NUM_GPUS)
+
+def _vram_note():
+    if CPU_ONLY:
+        return (
+            "COMPUTE: No GPU — train nanoGPT on CPU+RAM. Use a SMALL config (few layers,\n"
+            "short context, small batch, few steps) so a cycle finishes in reasonable time.\n"
+        )
+    if LOW_VRAM:
+        return (
+            f"COMPUTE: ONE small GPU (~{MIN_VRAM_MB} MB VRAM, CUDA_VISIBLE_DEVICES set for you).\n"
+            "LOW-VRAM RULES: keep the model/batch within VRAM — reduce batch_size and/or\n"
+            "sequence length, use gradient accumulation to keep the EFFECTIVE token budget,\n"
+            "enable bf16/fp16 autocast, and prefer fewer/narrower layers. If a config OOMs,\n"
+            "halve the batch and retry; if it still OOMs, rerun on CPU (CUDA_VISIBLE_DEVICES=\"\").\n"
+            "Do NOT copy H100-scale hyperparameters verbatim — they will not fit.\n"
+        )
+    return "COMPUTE: GPU available (CUDA_VISIBLE_DEVICES set for you).\n"
+
 # On cold start, dispatch GPU #1 as soon as the first queue is seeded (don't wait
-# for analysts to finish their cycle).
-
-for i, agent_name in enumerate(gpu_agents):
-    cuda = "0" if i % 2 == 0 else "1"
-    Task(
-        subagent_type="general-purpose",
-        description=f"{agent_name} experiment",
-        prompt=(
-            f"You are {agent_name}.\n"
-            f"FOCUS_ROOT={FOCUS_ROOT}\n"
-            f"CUDA_VISIBLE_DEVICES={cuda}\n"
-            f"MODE=execute\n"
-            f"Read {FOCUS_ROOT}/agents/{agent_name}/HEARTBEAT.md and follow it.\n"
-            f"Start at Part 0 (Mode Selector).\n"
-            f"When done: <promise>{agent_name} cycle complete</promise>"
-        ),
-    )
-    # Wait for this agent to finish (or pair with the other GPU) before the next.
+# for analysts to finish their cycle). Launch up to `max_concurrent` agents, each on
+# its own device, then wait for that wave before launching the next.
+for wave_start in range(0, len(gpu_agents), max_concurrent):
+    wave = gpu_agents[wave_start:wave_start + max_concurrent]
+    for slot, agent_name in enumerate(wave):
+        Task(
+            subagent_type="general-purpose",
+            description=f"{agent_name} experiment",
+            prompt=(
+                f"You are {agent_name}.\n"
+                f"FOCUS_ROOT={FOCUS_ROOT}\n"
+                f"CUDA_VISIBLE_DEVICES={_cuda_for(slot)}\n"
+                f"LOW_VRAM={LOW_VRAM}\n"
+                f"GPU_VRAM_MB={MIN_VRAM_MB}\n"
+                f"MODE=execute\n"
+                f"{_vram_note()}"
+                f"Read {FOCUS_ROOT}/agents/{agent_name}/HEARTBEAT.md and follow it.\n"
+                f"Start at Part 0 (Mode Selector).\n"
+                f"When done: <promise>{agent_name} cycle complete</promise>"
+            ),
+        )
+    # Wait for the whole wave to finish before dispatching the next (keeps each
+    # physical GPU single-booked).
 ```
 
-That's it. No workspace IDs, no team names, no step-by-step instructions in the prompt. HEARTBEAT.md tells agents how to discover identity, team, workspace, and protocol.
+No workspace IDs, no team names, no step-by-step instructions in the prompt beyond the
+compute note. HEARTBEAT.md tells agents how to discover identity, team, workspace, and protocol.
 
 ---
 
@@ -209,7 +266,7 @@ def periodic_hooks(cycle_count):
         meta_improve(cycle_count)
 
 def meta_improve(cycle_count):
-    import sys, shutil
+    import os, sys, shutil
     sys.path.insert(0, str(FOCUS_ROOT / "scripts"))
     from meta_diagnostics import analyze_experiments, print_diagnostics
 
@@ -218,7 +275,10 @@ def meta_improve(cycle_count):
     # ── Step 1: Harvest cycle_result.json from every GPU agent ──────────────
     # GPU agents write results here but experiments.jsonl may be missing entries.
     experiments_log = FOCUS_ROOT / "logs" / "experiments.jsonl"
-    gpu_agents = [f"{PREFIX}_gpu{i}" for i in range(1, 7)]
+    gpu_agents = sorted(
+        a for a in os.listdir(FOCUS_ROOT / "agents")
+        if "_gpu" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+    )
     harvested = 0
     for agent_name in gpu_agents:
         result_file = FOCUS_ROOT / "agents" / agent_name / "cycle_result.json"

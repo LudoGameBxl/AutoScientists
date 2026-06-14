@@ -62,6 +62,27 @@ nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits
 ```
 If >1000 MiB used on your GPU → do analyst work instead.
 
+### Step 1.1 — Respect the hardware profile (LOW_VRAM / CPU fallback)
+
+Your launch prompt sets `CUDA_VISIBLE_DEVICES`, and may set `LOW_VRAM=True` and
+`GPU_VRAM_MB` (the size of your card). The orchestrator already guarantees **at most one
+training per physical GPU at a time** — do NOT launch a second concurrent training on your
+device, and do NOT widen `CUDA_VISIBLE_DEVICES` to grab more GPUs than you were assigned.
+
+- **`CUDA_VISIBLE_DEVICES=""`** → no GPU. Train on CPU+RAM. Keep configs small (fewer
+  layers/steps, modest batch) so a cycle still finishes; classical ML (XGBoost/LightGBM,
+  sklearn, GP) is a good fit.
+- **`LOW_VRAM=True`** (small card, e.g. 8 GB) → keep the model+batch inside VRAM:
+  reduce batch size and/or sequence length, use **gradient accumulation** to preserve the
+  effective batch/token budget, enable **bf16/fp16 autocast (AMP)**, consider gradient
+  checkpointing, and prefer compact or frozen-pretrained backbones over training large
+  models from scratch. Do NOT copy H100-scale hyperparameters verbatim — they will OOM.
+- **CUDA OOM is recoverable, not a failed experiment.** Wrap training so that on
+  `torch.cuda.OutOfMemoryError` (or `RuntimeError: CUDA out of memory`) you
+  `torch.cuda.empty_cache()`, halve the batch size, and retry; if it still OOMs, rerun the
+  same config on CPU (`CUDA_VISIBLE_DEVICES=""`). Report the result either way — record the
+  config that actually ran. Never report a metric from a run that crashed.
+
 ### Step 1.5 — Shared-Baseline Coordination — REQUIRED
 
 If the champion file is in `awaiting_baseline` state (no metric_value

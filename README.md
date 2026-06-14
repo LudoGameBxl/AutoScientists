@@ -46,6 +46,10 @@ claude -p "Read runbook.md and execute. Task: task-protein-gym. Run name: spike_
 
 Each launch materializes a new sibling directory `../<run-name>/` with its own copy of the system, agents, workspace, and logs; the template itself stays clean across runs. Hardware requirements vary per task — see each `task-<name>/README.md`.
 
+### Hardware
+
+The paper used 2× H100 (80 GB), but the system is **hardware-adaptive**: `launch.py` auto-detects the local GPUs and sizes the agent pool to match, writing a `HARDWARE.json` into each run dir. It runs on a **single consumer GPU** (e.g. RTX 2060 Super, 8 GB) or **CPU-only** — at most one training runs per physical GPU at a time, so the card is never overloaded; experiments just take longer. On a low-VRAM card (< 16 GB) agents automatically keep configs small (reduced batch + gradient accumulation, bf16/fp16) and fall back to CPU on OOM. Override detection with `AUTOSCI_FORCE_CPU=1`, `AUTOSCI_NUM_GPUS`, `AUTOSCI_GPU_AGENTS`, etc. — see [`system/reference/HARDWARE.md`](system/reference/HARDWARE.md).
+
 ## Adding a new task
 
 Drop a `task-<name>/` directory at the repo root with two files:
