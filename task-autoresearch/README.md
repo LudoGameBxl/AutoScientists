@@ -26,4 +26,10 @@ Stagnation: 0 KEEPs in the last 10 experiments. See `LAUNCH.md` → `## Hook: st
 
 ## Hardware
 
-2× NVIDIA H100 (80 GB) recommended. The orchestrator pins `CUDA_VISIBLE_DEVICES=0` and `=1` and runs one GPU agent per device sequentially.
+Hardware-adaptive — `launch.py` auto-detects the local GPUs (`HARDWARE.json` in the run dir) and sizes the agent pool to match. At most one training runs per physical GPU at a time.
+
+- **2× NVIDIA H100 (80 GB)** — the reference rig; two agents train concurrently on `CUDA_VISIBLE_DEVICES=0`/`=1`.
+- **Single consumer GPU (e.g. RTX 2060 Super, 8 GB)** — one training at a time on device 0; agents keep nanoGPT configs small (reduced batch/sequence length, gradient accumulation, bf16/fp16) and fall back to CPU on OOM. Cycles take longer, which is expected.
+- **CPU-only** — set `AUTOSCI_FORCE_CPU=1` (or run on a box with no GPU). Slow but functional.
+
+See `system/reference/HARDWARE.md` for detection details and the `AUTOSCI_*` overrides.

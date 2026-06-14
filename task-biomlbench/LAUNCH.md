@@ -42,17 +42,30 @@ from datetime import timedelta
 # GPU tasks get more time; CPU-only gets 8 h.
 DEADLINE_BUFFER_MINUTES = 15
 
-def _gpu_is_available():
+# Prefer the hardware profile written by launch.py (num_gpus / min_vram_mb / low_vram);
+# fall back to live nvidia-smi if it is missing (e.g. an older run dir).
+import json as _json
+_hw_path = FOCUS_ROOT / "HARDWARE.json"
+HW = _json.loads(_hw_path.read_text()) if _hw_path.exists() else {}
+
+def _detect_gpu():
+    """Return (available, min_vram_mb). Honours HARDWARE.json, else nvidia-smi."""
+    if "num_gpus" in HW:
+        return HW["num_gpus"] > 0, HW.get("min_vram_mb", 0)
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10
         )
-        return any(l.strip() for l in r.stdout.splitlines())
+        vrams = [int(float(l.strip())) for l in r.stdout.splitlines() if l.strip()]
+        return (len(vrams) > 0), (min(vrams) if vrams else 0)
     except Exception:
-        return False
+        return False, 0
 
-GPU_AVAILABLE      = _gpu_is_available()
+GPU_AVAILABLE, MIN_VRAM_MB = _detect_gpu()
+# < 16 GB ⇒ memory-constrained: prefer methods that fit (smaller batches / models),
+# and fall back to CPU on OOM rather than crashing the cycle.
+LOW_VRAM = bool(HW.get("low_vram", GPU_AVAILABLE and 0 < MIN_VRAM_MB < 16000))
 WALL_CLOCK_HOURS   = 16 if ("A100" in task_md or GPU_AVAILABLE) else 8
 _task_says_cpu_only = 'CUDA_VISIBLE_DEVICES=""' in task_md or "CPU-only" in task_md
 
@@ -69,7 +82,8 @@ else:
     IS_CPU_ONLY  = True
     CUDA_SETTING = '""'
 
-print(f"GPU_AVAILABLE={GPU_AVAILABLE}  IS_CPU_ONLY={IS_CPU_ONLY}  CUDA_SETTING={CUDA_SETTING}")
+print(f"GPU_AVAILABLE={GPU_AVAILABLE}  LOW_VRAM={LOW_VRAM}  MIN_VRAM_MB={MIN_VRAM_MB}  "
+      f"IS_CPU_ONLY={IS_CPU_ONLY}  CUDA_SETTING={CUDA_SETTING}")
 
 # ── Deadline clock (persist launch time so resumes share the same deadline) ─
 launch_ts_file = FOCUS_ROOT / "logs" / "launch_timestamp.txt"
@@ -422,24 +436,35 @@ analyst_prompt_extras = (
 
 ## Hook: gpu_dispatch
 
-Two dispatch modes depending on hardware:
+Two dispatch modes depending on hardware. In both, discover the GPU agents from the
+roster instead of hardcoding 6 — `launch.py` sizes the pool to the machine (2 on a
+single consumer GPU, 6 on the 3×2-H100 reference rig):
+
+```python
+import os
+gpu_agents = sorted(
+    a for a in os.listdir(FOCUS_ROOT / "agents")
+    if "_gpu" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+)
+analysts = sorted(
+    a for a in os.listdir(FOCUS_ROOT / "agents")
+    if "_analyst" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+)
+```
 
 ### CPU-only tasks (`IS_CPU_ONLY=True`)
 
-All 6 GPU agents share the CPU pool — launch analysts AND GPU agents together in a single message, fully in parallel.
+All GPU agents share the CPU pool — launch analysts AND GPU agents together in a single message, fully in parallel.
 
 ```python
-analysts   = [f"{PREFIX}_analyst{i}" for i in (1, 2, 3)]
-gpu_agents = [f"{PREFIX}_gpu{i}" for i in range(1, 7)]
-
-# (analysts already launched in Step 5b; here we add the 6 GPU agents in parallel)
+# (analysts already launched in Step 5b; here we add the GPU agents in parallel)
 for agent_name in gpu_agents:
     Agent(
         description=f"{agent_name} cycle (CPU parallel) — {deadline_status()}",
         prompt=_gpu_prompt(agent_name, time_remaining_minutes(), '""'),
         run_in_background=True,
     )
-# All 9 agents run concurrently. Wait for all to complete before Step 5d.
+# All agents (analysts + GPU workers) run concurrently. Wait for all to complete before Step 5d.
 ```
 
 ### GPU tasks (`IS_CPU_ONLY=False`) — mixed dispatch
@@ -530,12 +555,24 @@ def _gpu_prompt(agent_name, rem, cuda):
             "Mordred+RF, Tanimoto-GP, AutoML, offline embeddings + linear head.\n\n"
             "The team should run a MIX: ideally 2-3 GPU and 2-3 CPU experiments per cycle.\n"
         )
+        if LOW_VRAM:
+            compute_note += (
+                f"\nLOW-VRAM GPU (~{MIN_VRAM_MB} MB). The card is small, so for GPU experiments:\n"
+                "  - Use small batch sizes + gradient accumulation; enable bf16/fp16 (AMP).\n"
+                "  - Prefer compact / pretrained-frozen backbones over training big models from scratch;\n"
+                "    extract embeddings on GPU then fit a light head, or use gradient checkpointing.\n"
+                "  - Wrap training in try/except for CUDA OOM: on OOM, halve the batch and retry,\n"
+                "    then fall back to CPU (CUDA_VISIBLE_DEVICES=\"\") rather than failing the cycle.\n"
+                "  - When a classical CPU method is competitive, prefer it — it frees the GPU and never OOMs.\n"
+            )
     div_note = _approach_diversity_note()
     return (
         f"You are {agent_name}.\n"
         f"FOCUS_ROOT={FOCUS_ROOT}\n"
         f"CUDA_VISIBLE_DEVICES={cuda}\n"
         f"GPU_AVAILABLE={GPU_AVAILABLE}\n"
+        f"LOW_VRAM={LOW_VRAM}\n"
+        f"GPU_VRAM_MB={MIN_VRAM_MB}\n"
         f"MODE=execute\n"
         f"BIOMLBENCH=true\n"
         f"TIME_REMAINING_MINUTES={rem:.0f}\n"

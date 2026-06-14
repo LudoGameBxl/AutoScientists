@@ -39,7 +39,7 @@ $PYTHON task/repo/kermut.py SPIKE_SARS2_Starr_2020_binding fold_random_5
 ```
 
 **Expected runtime: ~32s for all 5 folds per split** on a GPU node.
-GPU is required (CUDA). The script auto-detects and will warn if falling back to CPU.
+A GPU is recommended but not required: the GP runs on precomputed ESM-2 embeddings, so it fits on a small (8 GB) card and `kermut.py` auto-detects and falls back to CPU+RAM (several minutes per split — slower but functional). On a CPU-only box, launch with `AUTOSCI_FORCE_CPU=1`.
 
 **Baseline results (Kermut GP reproduction — verified against official kermut benchmark):**
 

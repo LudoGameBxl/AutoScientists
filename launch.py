@@ -555,19 +555,103 @@ PREFIX = RUN_ID
 if len(PREFIX) > 16:
     PREFIX = PREFIX[:6] + PREFIX[-10:]
 
-# Agent roster: name -> (description, role, server, gpu)
+# ── Hardware detection (auto-sizes the agent roster to the local machine) ──────
+# The original template assumed 6 physical GPUs (3 servers × 2× H100). On a single
+# consumer GPU (e.g. RTX 2060 Super, 8 GB) or a CPU-only box that roster would
+# permanently over-subscribe the device. We detect what is actually present and
+# size the GPU-agent pool accordingly. Everything is overridable by env var so the
+# template still works unchanged on a big multi-GPU rig.
+#
+#   AUTOSCI_FORCE_CPU=1        — ignore any GPU, run everything on CPU+RAM
+#   AUTOSCI_NUM_GPUS=N         — override detected physical GPU count
+#   AUTOSCI_GPU_VRAM_MB=N      — override detected per-GPU VRAM (smallest card)
+#   AUTOSCI_GPU_AGENTS=N       — override number of GPU-agent identities
+#   AUTOSCI_ANALYSTS=N         — override number of analyst agents (default 3)
+#
+# Note: GPU agents always serialize on each physical GPU at dispatch time (see each
+# task profile's gpu_dispatch hook), so the agent count is just how many rotation
+# slots exist — never how many trainings run at once. The card is never double-booked.
+def _detect_gpus():
+    """Return (count, min_vram_mb, names). (0, 0, []) when no usable GPU is found."""
+    if os.environ.get("AUTOSCI_FORCE_CPU", "").strip().lower() in ("1", "true", "yes", "on"):
+        return 0, 0, []
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        )
+        names, vrams = [], []
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            names.append(parts[0])
+            try:
+                vrams.append(int(float(parts[1])))
+            except (ValueError, IndexError):
+                vrams.append(0)
+        if not names:
+            return 0, 0, []
+        return len(names), min(vrams), names
+    except Exception:
+        return 0, 0, []
+
+
+_num_gpus_detected, _min_vram_detected, _gpu_names = _detect_gpus()
+NUM_GPUS    = int(os.environ.get("AUTOSCI_NUM_GPUS", _num_gpus_detected))
+MIN_VRAM_MB = int(os.environ.get("AUTOSCI_GPU_VRAM_MB", _min_vram_detected))
+# < 16 GB ⇒ treat as memory-constrained: agents must prefer small batches, gradient
+# accumulation, mixed precision, smaller models, and fall back to CPU on OOM.
+LOW_VRAM = NUM_GPUS > 0 and 0 < MIN_VRAM_MB < 16000
+
+# Number of GPU-agent identities (serialized per physical GPU at dispatch).
+if "AUTOSCI_GPU_AGENTS" in os.environ:
+    GPU_AGENT_COUNT = max(1, int(os.environ["AUTOSCI_GPU_AGENTS"]))
+elif NUM_GPUS == 0:
+    GPU_AGENT_COUNT = 2              # CPU-only: a couple of parallel CPU workers, don't swamp the box
+elif NUM_GPUS == 1:
+    GPU_AGENT_COUNT = 2              # single GPU: 2 rotation slots, never run concurrently
+else:
+    GPU_AGENT_COUNT = NUM_GPUS * 2   # original behaviour (6 for the 3×2-H100 reference rig)
+
+ANALYST_COUNT = max(1, int(os.environ.get("AUTOSCI_ANALYSTS", 3)))
+
+if NUM_GPUS == 0:
+    print(f"  Hardware: CPU-only ({GPU_AGENT_COUNT} CPU worker agents, {ANALYST_COUNT} analysts)")
+else:
+    _vram_str = f"{MIN_VRAM_MB} MB" if MIN_VRAM_MB else "unknown VRAM"
+    _names_str = ", ".join(_gpu_names) if _gpu_names else "GPU"
+    print(f"  Hardware: {NUM_GPUS}× {_names_str} ({_vram_str}{', LOW_VRAM' if LOW_VRAM else ''}) "
+          f"→ {GPU_AGENT_COUNT} GPU agents, {ANALYST_COUNT} analysts")
+
+# Agent roster: name -> (description, role, server, gpu).
+# Built dynamically from the detected/overridden hardware above. GPU agents are
+# pinned round-robin across the available physical GPUs (device 0 only on a single
+# card); when no GPU is present they carry gpu=-1 and run on CPU.
 AGENTS = {
-    f"{PREFIX}_monitor":    ("Focus area monitor — bootstraps, forms teams, monitors health",   "monitor",   "server1", -1),
-    f"{PREFIX}_gpu1":     ("GPU agent 1 — runs experiments on GPU 0",                       "gpu",     "server1",  0),
-    f"{PREFIX}_gpu2":     ("GPU agent 2 — runs experiments on GPU 1",                       "gpu",     "server1",  1),
-    f"{PREFIX}_gpu3":     ("GPU agent 3 — runs experiments on GPU 0",                       "gpu",     "server2",  0),
-    f"{PREFIX}_gpu4":     ("GPU agent 4 — runs experiments on GPU 1",                       "gpu",     "server2",  1),
-    f"{PREFIX}_gpu5":     ("GPU agent 5 — runs experiments on GPU 0",                       "gpu",     "server3",  0),
-    f"{PREFIX}_gpu6":     ("GPU agent 6 — runs experiments on GPU 1",                       "gpu",     "server3",  1),
-    f"{PREFIX}_analyst1": ("Analyst 1 — researches mechanisms, proposes experiments",        "analyst", "server1", -1),
-    f"{PREFIX}_analyst2": ("Analyst 2 — researches mechanisms, proposes experiments",        "analyst", "server2", -1),
-    f"{PREFIX}_analyst3": ("Analyst 3 — researches mechanisms, proposes experiments",        "analyst", "server3", -1),
+    f"{PREFIX}_monitor": ("Focus area monitor — bootstraps, forms teams, monitors health", "monitor", "server1", -1),
 }
+for _i in range(1, GPU_AGENT_COUNT + 1):
+    _dev = (_i - 1) % NUM_GPUS if NUM_GPUS > 0 else -1
+    _where = f"GPU {_dev}" if _dev >= 0 else "CPU"
+    AGENTS[f"{PREFIX}_gpu{_i}"] = (f"GPU agent {_i} — runs experiments on {_where}", "gpu", "server1", _dev)
+for _i in range(1, ANALYST_COUNT + 1):
+    AGENTS[f"{PREFIX}_analyst{_i}"] = (f"Analyst {_i} — researches mechanisms, proposes experiments", "analyst", "server1", -1)
+
+# Persist the detected hardware profile so the orchestrator (runbook.md hooks) and
+# the agents can read it without re-shelling out to nvidia-smi. The gpu_dispatch
+# hooks read NUM_GPUS / LOW_VRAM from here to size and serialize their dispatch.
+(RUN_DIR / "HARDWARE.json").write_text(json.dumps({
+    "num_gpus":        NUM_GPUS,
+    "min_vram_mb":     MIN_VRAM_MB,
+    "low_vram":        LOW_VRAM,
+    "gpu_agent_count": GPU_AGENT_COUNT,
+    "analyst_count":   ANALYST_COUNT,
+    "gpu_names":       _gpu_names,
+    "cpu_only":        NUM_GPUS == 0,
+}, indent=2))
 
 NOW = datetime.now(timezone.utc).isoformat()
 

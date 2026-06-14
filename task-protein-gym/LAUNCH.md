@@ -58,8 +58,24 @@ PROTEIN     = "SPIKE_SARS2_Starr_2020_binding"
 KERMUT_DATA = os.environ["KERMUT_DATA"]   # absolute path to kermut/data (set before launching)
 PYTHON      = os.environ["PYTHON"]        # absolute path to python interpreter
 
-gpu_agents = [f"{PREFIX}_gpu{i}" for i in range(1, 7)]
-analysts   = [f"{PREFIX}_analyst{i}" for i in (1, 2, 3)]
+# Hardware profile written by launch.py. The Kermut GP runs on precomputed ESM-2
+# embeddings (3802×1280), so it fits comfortably even on an 8 GB card and can also
+# run on CPU+RAM (slower). Pick the CUDA setting accordingly.
+_hw_path = FOCUS_ROOT / "HARDWARE.json"
+HW       = json.loads(_hw_path.read_text()) if _hw_path.exists() else {}
+CPU_ONLY = HW.get("cpu_only", False)
+CUDA_SETTING = '""' if CPU_ONLY else "0"
+
+# Discover GPU/analyst agents from the roster (launch.py sizes the pool to the machine —
+# 2 on a single consumer GPU, 6 on the 3×2-H100 reference rig). Sorted for stable order.
+gpu_agents = sorted(
+    a for a in os.listdir(FOCUS_ROOT / "agents")
+    if "_gpu" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+)
+analysts   = sorted(
+    a for a in os.listdir(FOCUS_ROOT / "agents")
+    if "_analyst" in a and (FOCUS_ROOT / "agents" / a).is_dir()
+)
 
 MAX_SUBMISSIONS_PER_AGENT = 10
 
@@ -225,7 +241,7 @@ def _gpu_prompt(agent_name, remaining_budget):
     return (
         f"You are {agent_name}.\n"
         f"FOCUS_ROOT={FOCUS_ROOT}\n"
-        f"CUDA_VISIBLE_DEVICES=0\n"
+        f"CUDA_VISIBLE_DEVICES={CUDA_SETTING}\n"
         f"MODE=execute\n"
         f"TASK=proteingym-spike\n"
         f"PROTEIN=SPIKE_SARS2_Starr_2020_binding\n"
@@ -237,7 +253,8 @@ def _gpu_prompt(agent_name, remaining_budget):
         f"\n"
         f"You are evolving task/repo/kermut.py — copy it to your workspace and modify it.\n"
         f"Do NOT use task/embeddings_*/ (mutant ordering bug). Load from KERMUT_DATA h5 files.\n"
-        f"Runtime: ~32s per split (5 folds), ~96s total for all 3 splits.\n"
+        f"Runtime: ~32s per split (5 folds) on GPU, ~96s total for all 3 splits.\n"
+        f"COMPUTE: {'CPU-only (no GPU) — kermut.py auto-detects and runs on CPU+RAM; expect several minutes per split, that is fine.' if CPU_ONLY else 'GPU set via CUDA_VISIBLE_DEVICES. The GP on precomputed ESM-2 embeddings fits in 8 GB; if you hit CUDA OOM, rerun with CUDA_VISIBLE_DEVICES=\"\" (CPU) rather than failing.'}\n"
         f"Leaderboard: proteingym-spike at clawlab-api.aiscientist.tools\n"
         f"\n"
         f"Read {FOCUS_ROOT}/agents/{agent_name}/HEARTBEAT.md and follow it.\n"

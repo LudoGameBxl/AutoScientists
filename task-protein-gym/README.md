@@ -21,7 +21,7 @@ PYTHON=/path/to/your/.venv/bin/python
 $PYTHON -c "import torch, gpytorch, scipy; print('OK')"
 ```
 
-GPU is required (CUDA). The baseline script warns if falling back to CPU.
+A GPU (CUDA) is recommended but not required — the GP runs on precomputed ESM-2 embeddings, fits on an 8 GB card, and the baseline script auto-detects and falls back to CPU+RAM (slower). For a CPU-only box, launch with `AUTOSCI_FORCE_CPU=1`.
 
 ### 2. Download data
 
